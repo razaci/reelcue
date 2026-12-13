@@ -16,12 +16,12 @@
 </style>
 </head>
 <body>
-<header class="bar"><a href="./" class="brand"><span class="mark" aria-hidden="true">◉</span> Reel<span>Cue</span></a><nav aria-label="Main"><a href="#search">Search</a><button class="quiet" id="library" type="button">Saved <span id="saved-count">0</span></button></nav></header>
+<header class="bar"><a href="#search" class="brand"><span class="mark" aria-hidden="true">◉</span> Reel<span>Cue</span></a><nav aria-label="Main"><a href="#search">Search</a><button class="quiet" id="library" type="button">Saved <span id="saved-count">0</span></button></nav></header>
 <main>
 <section class="hero" aria-labelledby="hero-title"><div class="hero-inner">
 <p class="kicker"><span></span> THE INDIE FILM MUSIC ARCHIVE</p>
 <h1 id="hero-title">Stay for<br>the <em>music.</em></h1>
-<p>Find the songs tucked into indie films and turn their credits into a playlist.</p>
+<p>Enter a film name to find its soundtrack and songs.</p>
 <form id="search"><label class="sr" for="title-search">Film title</label><input id="title-search" placeholder="Search a film title…" required maxlength="120" enterkeyhint="search"><button type="submit">Find tracks <span aria-hidden="true">↗</span></button></form>
 <p class="notice" id="search-status" role="status"></p>
 </div></section>
@@ -72,7 +72,7 @@ function slug(text) {
   return text.normalize('NFKD').replace(/\p{M}+/gu,'').toLowerCase()
     .replace(/['’]/g,'').replace(/[^a-z0-9]+/g,'-').replace(/^-|-$/g,'');
 }
-const key = film => slug(film.title) + ':' + film.year;
+const key = film => film.album || slug(film.title) + ':' + film.year;
 const spotifySearch = ([title, artist]) => 'https://open.spotify.com/search/' + encodeURIComponent((title + ' ' + artist).trim());
 
 function cards() {
@@ -84,12 +84,12 @@ function cards() {
   list.replaceChildren();
   if (!films.length) list.append(make('p','Save a film from its tracklist to find it here.','empty'));
   for (const film of films) {
-    const card = button('', () => show(film, true), 'card');
+    const card = button('', () => selectFilm(film), 'card');
     const still = make('span', '', 'still generic');
     still.append(make('span', film.year || 'Film credits', 'tag'));
     const body = make('span', '', 'card-body');
     const text = make('span');
-    text.append(make('span', film.title, 'card-title'), make('span', film.tracks.length + ' documented tracks', 'card-meta'));
+    text.append(make('span', film.title, 'card-title'), make('span', film.album && !film.tracks.length ? film.artist + ' · View songs' : film.tracks.length + ' documented tracks', 'card-meta'));
     const arrow = make('span','↗','arrow');
     arrow.setAttribute('aria-hidden','true');
     body.append(text, arrow);
@@ -117,7 +117,7 @@ function show(film, scroll = false) {
   const title = make('h2',film.title);
   title.tabIndex = -1;
   const meta = [film.year, film.tracks.length + ' documented tracks',
-    film.release ? 'No album located in release research' : 'Album status unverified'].filter(Boolean);
+    film.album ? 'Soundtrack album · ' + film.artist : film.release ? 'No album located in release research' : 'Album status unverified'].filter(Boolean);
   const actions = make('div','','actions');
   const save = button(saved.some(item => key(item) === key(film)) ? 'Remove from saved' : 'Save film', () => {
     const existing = saved.some(item => key(item) === key(film));
@@ -128,7 +128,7 @@ function show(film, scroll = false) {
     } catch { openDialog('Couldn’t save the film',make('p','Your browser storage may be full or unavailable.')); }
   });
   actions.append(button('Build Spotify playlist', () => spotifySetup(film), 'action'),
-    save, button('Share tracks', () => share(film)), link('View credits ↗', film.source, 'action outline'));
+    save, button('Share tracks', () => share(film)), link(film.album ? 'View album ↗' : 'View credits ↗', film.source, 'action outline'));
   if (film.release && film.release !== film.source) actions.append(link('Release research ↗',film.release,'action outline'));
   head.append(title, make('p', meta.join(' · '), 'meta'), actions);
   panel.append(head);
@@ -148,59 +148,78 @@ function show(film, scroll = false) {
   if (scroll) { title.focus({preventScroll:true}); $('film-detail').scrollIntoView(); }
 }
 
+let serial = 0;
+function music(path, params, signal) {
+  return new Promise((resolve,reject) => {
+    const fn = 'reelcue' + ++serial;
+    const script = document.createElement('script');
+    const timer = setTimeout(fail,12000);
+    function clean() {
+      clearTimeout(timer);
+      script.remove();
+      delete window[fn];
+      signal.removeEventListener('abort',fail);
+    }
+    function fail() { clean(); reject(Error('Music lookup failed')); }
+    signal.addEventListener('abort',fail);
+    window[fn] = data => { clean(); resolve(data.results || []); };
+    script.onerror = fail;
+    script.src = 'https://itunes.apple.com/' + path + '?' + new URLSearchParams({...params,callback:fn});
+    document.head.append(script);
+  });
+}
+async function selectFilm(film) {
+  if (film.tracks.length) return show(film,true);
+  resetSearch();
+  const controller = searchRequest = new AbortController();
+  const status = $('search-status');
+  status.textContent = 'Loading songs…';
+  try {
+    const rows = await music('lookup',{id:film.album,entity:'song',limit:200},controller.signal);
+    film.tracks = rows.filter(r=>r.kind==='song' && r.collectionId===film.album).map(r=>[r.trackName,r.artistName]);
+    if (!film.tracks.length) throw Error();
+    status.textContent = ''; cards(); show(film,true);
+  } catch {
+    if (!controller.signal.aborted) status.replaceChildren('Songs unavailable. ',link('Open album ↗',film.source));
+  }
+}
 $('search').addEventListener('submit', async event => {
   event.preventDefault();
   const query = $('title-search').value.trim();
-  const [, title, year] = query.match(/^(.+?)\s+\((\d{4})\)$/) || [null,query,''];
-  const needle = slug(title);
-  if (!needle) return;
-  showingSaved = false;
-  found = [];
-  cards();
+  if (!query) return;
+  resetSearch();
+  showingSaved = false; found = []; cards();
   $('film-detail').hidden = true;
-  if (location.protocol === 'file:') {
-    if (/iPhone|iPad|Android/i.test(navigator.userAgent)) {
-      const open = link('Search online sources ↗', 'https://www.google.com/search?q=' +
-        encodeURIComponent(query + ' film soundtrack song credits'));
-      open.style.textDecoration = 'underline';
-      $('search-status').replaceChildren('In-app lookup needs a hosted ReelCue address. ', open);
-      return;
-    }
-    const address = new URL('http://127.0.0.1:4187/');
-    address.searchParams.set('film', query);
-    const open = make('a', 'Open live lookup on this PC ↗');
-    open.href = address.href;
-    open.style.textDecoration = 'underline';
-    $('search-status').replaceChildren('This downloaded copy needs the ReelCue server. ', open);
-    return;
-  }
-  if (!navigator.onLine) {
-    $('search-status').textContent = 'You’re offline. Reconnect to search for film credits.';
-    return;
-  }
-  const queryButton = event.target.querySelector('button');
-  const controller = new AbortController();
-  searchRequest = controller;
-  queryButton.disabled = true;
-  $('search-status').textContent = 'Checking film credit sources…';
+  const [,title,year] = query.match(/^(.+?)\s+\((\d{4})\)$/) || [null,query,''];
+  const controller = searchRequest = new AbortController();
+  const signal = controller.signal;
+  const status = $('search-status');
+  status.textContent = 'Searching for music…';
   try {
-    const endpoint = new URL('api/credits', base);
-    endpoint.search = new URLSearchParams({title,year});
-    const response = await fetch(endpoint, {signal:controller.signal});
-    if (!response.ok) {
-      $('search-status').textContent = response.status === 404 && response.headers.get('content-type')?.includes('application/json')
-        ? 'No documented tracklist found for that title.' : 'The credit sources are unavailable right now. Try again in a moment.';
-      return;
+    let credits;
+    if (/^https?:$/.test(location.protocol)) {
+      try {
+        const r = await fetch(new URL('api/credits?' + new URLSearchParams({title,year}),base),{signal});
+        if (r.ok) credits = await r.json();
+      } catch {}
     }
-    const film = await response.json();
-    found = [film]; cards(); show(film,true);
-    $('search-status').textContent = '';
-  } catch (error) {
-    if (error.name !== 'AbortError') $('search-status').textContent = 'Live lookup is unavailable right now.';
-  } finally {
-    if (searchRequest === controller) {
-      queryButton.disabled = false; searchRequest = undefined;
+    if (signal.aborted) return;
+    if (credits?.tracks?.length) {
+      found = [credits]; cards(); show(credits,true); status.textContent = ''; return;
     }
+    const albums = await music('search',{term:title+' soundtrack',entity:'album',limit:30},signal);
+    const words = slug(title).split('-').filter(w=>w && !['the','a','an'].includes(w));
+    found = albums.filter(a=>a.collectionViewUrl?.startsWith('https://') &&
+      words.every(w=>slug(a.collectionName).split('-').includes(w)) &&
+      /soundtrack|motion picture|original score|film score/i.test(a.collectionName+' '+a.primaryGenreName))
+      .slice(0,8).map(a=>({album:a.collectionId,title:a.collectionName,year:a.releaseDate?.slice(0,4),
+        artist:a.artistName,source:a.collectionViewUrl,tracks:[]}));
+    if (!found.length) { status.textContent = 'No matching soundtrack found. Try another title.'; return; }
+    cards(); status.textContent = '';
+    if (found.length===1) await selectFilm(found[0]);
+    else $('films').scrollIntoView();
+  } catch {
+    if (!signal.aborted) status.textContent = 'Music search is unavailable. Please try again.';
   }
 });
 function openDialog(title, ...parts) {
@@ -360,7 +379,7 @@ if (requestedFilm && /^https?:$/.test(location.protocol)) {
 } else {
   spotifyCallback();
 }
-if ('serviceWorker' in navigator && /^https?:$/.test(location.protocol)) navigator.serviceWorker.register('./sw.js').catch(() => {});
+
 
 
 </script>
